@@ -1,0 +1,313 @@
+---
+title: "Accruals Anomaly Replication"
+author: "Wong Lok Hei"
+date: "2026-11-15"
+output:
+  html_document: default
+  pdf_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE)
+library(DBI)
+library(RPostgres)
+library(dplyr)
+library(dbplyr)
+library(tidyr)
+library(ggplot2)
+library(stargazer)
+library(lubridate)
+
+```
+
+```{r, include=FALSE}
+wrds <-
+dbConnect(
+Postgres(),
+host = 'wrds-pgdata.wharton.upenn.edu',
+port = 9737,
+sslmode = 'require',
+dbname = 'wrds',
+user = 'wonglhv',
+password = 'Lh246824682468'
+)
+```
+
+```{r, eval=FALSE}
+comp <- wrds %>%
+  tbl(in_schema('comp', 'funda')) %>%
+  filter(
+    fyear >= 1989,
+    fyear <= 2005,
+    indfmt == 'INDL',
+    datafmt == 'STD',
+    consol == 'C',
+    popsrc == 'D'
+  ) %>%
+  select(
+    gvkey, iid, tic, datadate, fyear, cusip, indfmt, consol, popsrc, curcd,
+    datafmt, curncd, currtr, fyr, at, act, ch, lct, dlc, txp, dp, sich, che,
+    oiadp, pddur, exchg
+  ) %>%
+  collect()
+
+comp %>% saveRDS('compustat_funda.rds')
+```
+
+```{r, eval=FALSE}
+msf <- wrds %>%
+  tbl(in_schema('crsp', 'msf')) %>%
+  filter(
+    date >= as.Date('1989-01-01'),
+    date <= as.Date('2007-12-31')
+  ) %>%
+  collect()
+
+msi <- wrds %>%
+  tbl(in_schema('crsp', 'msi')) %>%
+  filter(
+    date >= as.Date('1989-01-01'),
+    date <= as.Date('2007-12-31')
+  ) %>%
+  collect()
+
+saveRDS(msf, 'crsp_msf.rds')
+saveRDS(msi, 'crsp_msi.rds')
+```
+
+```{r, eval=FALSE}
+link.table <- wrds %>%
+  tbl(in_schema('crsp', 'ccmxpf_lnkhist')) %>%
+  filter(
+    linktype %in% c('LC', 'LU', 'LS'),
+    linkprim %in% c('C', 'P')
+  ) %>%
+  mutate(
+    linkenddt = ifelse(
+      is.na(linkenddt), max(linkenddt, na.rm = TRUE), linkenddt
+    )
+  ) %>%
+  rename(permno = lpermno) %>%
+  select(gvkey, permno, linkdt, linkenddt) %>%
+  collect()
+
+saveRDS(link.table, 'link_table.rds')
+```
+
+```{r}
+comp       <- readRDS('compustat_funda.rds')
+msf        <- readRDS('crsp_msf.rds')
+msi        <- readRDS('crsp_msi.rds')
+link.table <- readRDS('link_table.rds')
+```
+
+```{r}
+comp <- comp %>%
+  arrange(gvkey, fyear) %>%
+  group_by(gvkey) %>%
+  mutate(
+    lag_at  = lag(at),
+    lag_act = lag(act),
+    lag_che = lag(che),
+    lag_lct = lag(lct),
+    lag_dlc = lag(dlc),
+    lag_txp = lag(txp)
+  ) %>%
+  ungroup() %>%
+  mutate(
+    dCA   = act - lag_act,
+    dCash = che - lag_che,
+    dCL   = lct - lag_lct,
+    dSTD  = dlc - lag_dlc,
+    dTP   = txp - lag_txp,
+    Accruals = (dCA - dCash) - (dCL - dSTD - dTP) - dp
+  )
+```
+I think accruals capture the portion of earnings that arises from accounting adjustments rather than actual cash movements. The formula starts with the change in non-cash current assets, that has not yet turned into cash,  subtracts the change in non-debt current liabilities, that has not yet been paid in cash, and further subtracts depreciation & amortization, which is a non-cash expense, and resulted the net non-cash component of earnings.
+
+```{r}
+comp <- comp %>%
+  mutate(
+    avg_at = (at + lag_at) / 2
+  ) %>%
+   filter(!is.na(avg_at) & avg_at > 0) %>% 
+  mutate(
+    Accrual_Component = Accruals / avg_at,
+    Earnings          = oiadp / avg_at,
+    CashFlow          = (oiadp - Accruals) / avg_at
+  ) %>%
+   filter(is.finite(Accrual_Component), is.finite(Earnings), is.finite(CashFlow))
+```
+
+```{r}
+comp_dec <- comp %>%
+  drop_na(Accrual_Component, Earnings, CashFlow) %>%
+  filter(abs(Accrual_Component) < 1) %>%
+  group_by(fyear) %>%
+  mutate(
+    Accrual_Decile = ntile(Accrual_Component, 10),
+    CF_Decile      = ntile(CashFlow, 10)
+  ) %>%
+  ungroup()
+
+decile_summary <- comp_dec %>%
+  group_by(Accrual_Decile) %>%
+  summarise(
+    avg_accruals   = mean(Accrual_Component, na.rm = TRUE),
+    avg_cashflow   = mean(CashFlow, na.rm = TRUE),
+    avg_earnings   = mean(Earnings, na.rm = TRUE),
+    n = n()
+  )
+
+print(decile_summary)
+```
+
+```{r}
+comp_link <- comp_dec %>%
+  inner_join(link.table, by = 'gvkey', relationship = 'many-to-many') %>%
+  filter(datadate >= linkdt, datadate <= linkenddt) %>%
+  select(gvkey, permno, datadate, fyear, Accrual_Component, Accrual_Decile,
+         Earnings, CashFlow) %>%
+  distinct()
+
+msf_ret <- msf %>% select(permno, date, ret) %>% mutate(date = as.Date(date))
+msi_ret <- msi %>% select(date, vwretd) %>% mutate(date = as.Date(date))
+
+crsp_merged <- msf_ret %>%
+  inner_join(msi_ret, by = 'date') %>%
+  mutate(Abn_Ret = ret - vwretd) %>%
+  distinct(permno, date, .keep_all = TRUE)
+
+comp_link <- comp_link %>%
+  mutate(
+    window_start = datadate %m+% months(4),
+    window_end   = datadate %m+% months(16)
+  )
+
+car_data <- comp_link %>%
+  inner_join(crsp_merged, by = 'permno', relationship = "many-to-many") %>%
+  filter(date >= window_start, date <= window_end) %>%
+  group_by(gvkey, datadate, fyear, Accrual_Decile) %>%
+  summarise(
+    Cumulative_Abn_Ret = sum(Abn_Ret, na.rm = TRUE),
+    n_months = n(),
+    .groups = 'drop'
+  ) %>%
+  filter(n_months == 12)
+```
+
+```{r, warning=FALSE}
+car_data <- car_data %>%
+  mutate(Accrual_Decile = factor(Accrual_Decile))
+
+reg <- lm(Cumulative_Abn_Ret ~ Accrual_Decile - 1, data = car_data)
+
+stargazer(reg, type = 'text', title = 'Cumulative Abnormal Returns on Accrual Decile')
+```
+The regression results strongly support the existence of the accruals anomaly in the 1990–2005 period. The coefficients decline monotonically from Decile 1 (11.2%) to Decile 10 (-1.8%). The results indicate that firms with high accruals (poor earnings quality) significantly underperform firms with low accruals. Based on this, a viable trading strategy would be a long-short portfolio: taking a long position in the lowest accrual decile and a short position in the highest accrual decile. This strategy would have generated an average cumulative abnormal return spread of roughly 13% over the 12 months following portfolio formation. 
+
+```{r, warning=FALSE}
+comp_recent <- wrds %>%
+  tbl(in_schema('comp', 'funda')) %>%
+  filter(
+    fyear >= 2009,
+    fyear <= 2023,
+    indfmt == 'INDL',
+    datafmt == 'STD',
+    consol == 'C',
+    popsrc == 'D'
+  ) %>%
+  select(
+    gvkey, iid, tic, datadate, fyear, cusip, indfmt, consol, popsrc, curcd,
+    datafmt, curncd, currtr, fyr, at, act, ch, lct, dlc, txp, dp, sich, che,
+    oiadp, pddur, exchg
+  ) %>%
+  collect()
+
+
+msf_recent <- wrds %>%
+  tbl(in_schema('crsp', 'msf')) %>%
+  filter(date >= as.Date('2010-01-01'), date <= as.Date('2025-12-31')) %>%
+  collect()
+
+msi_recent <- wrds %>%
+  tbl(in_schema('crsp', 'msi')) %>%
+  filter(date >= as.Date('2010-01-01'), date <= as.Date('2025-12-31')) %>%
+  collect()
+
+comp_recent <- comp_recent %>%
+  arrange(gvkey, fyear) %>%
+  group_by(gvkey) %>%
+  mutate(
+    lag_at  = lag(at),
+    lag_act = lag(act),
+    lag_che = lag(che),
+    lag_lct = lag(lct),
+    lag_dlc = lag(dlc),
+    lag_txp = lag(txp)
+  ) %>%
+  ungroup() %>%
+  mutate(
+    dCA   = act - lag_act,
+    dCash = che - lag_che,
+    dCL   = lct - lag_lct,
+    dSTD  = dlc - lag_dlc,
+    dTP   = txp - lag_txp,
+    Accruals = (dCA - dCash) - (dCL - dSTD - dTP) - dp,
+    avg_at = (at + lag_at) / 2
+  ) %>%
+  filter(!is.na(avg_at) & avg_at > 0) %>% 
+  mutate(
+    Accrual_Component = Accruals / avg_at,
+    Earnings          = oiadp / avg_at,
+    CashFlow          = (oiadp - Accruals) / avg_at
+  ) %>%
+  filter(is.finite(Accrual_Component), is.finite(Earnings), is.finite(CashFlow))
+
+comp_dec_recent <- comp_recent %>%
+  drop_na(Accrual_Component, Earnings, CashFlow) %>%
+  filter(abs(Accrual_Component) < 1) %>%
+  group_by(fyear) %>%
+  mutate(
+    Accrual_Decile = ntile(Accrual_Component, 10)
+  ) %>%
+  ungroup()
+
+comp_link_recent <- comp_dec_recent %>%
+  inner_join(link.table, by = 'gvkey', relationship = 'many-to-many') %>%
+  filter(datadate >= linkdt, datadate <= linkenddt) %>%
+  select(gvkey, permno, datadate, fyear, Accrual_Decile) %>%
+  distinct()
+
+msf_ret_recent <- msf_recent %>% select(permno, date, ret) %>% mutate(date = as.Date(date))
+msi_ret_recent <- msi_recent %>% select(date, vwretd) %>% mutate(date = as.Date(date))
+
+crsp_merged_recent <- msf_ret_recent %>%
+  inner_join(msi_ret_recent, by = 'date') %>%
+  mutate(Abn_Ret = ret - vwretd) %>%
+  distinct(permno, date, .keep_all = TRUE)
+
+comp_link_recent <- comp_link_recent %>%
+  mutate(
+    window_start = datadate %m+% months(4),
+    window_end   = datadate %m+% months(16)
+  )
+
+car_data_recent <- comp_link_recent %>%
+  inner_join(crsp_merged_recent, by = 'permno', relationship = "many-to-many") %>%
+  filter(date >= window_start, date <= window_end) %>%
+  group_by(gvkey, datadate, fyear, Accrual_Decile) %>%
+  summarise(
+    Cumulative_Abn_Ret = sum(Abn_Ret, na.rm = TRUE),
+    n_months = n(),
+    .groups = 'drop'
+  ) %>%
+  filter(n_months == 12) %>%
+  mutate(Accrual_Decile = factor(Accrual_Decile))
+
+reg_recent <- lm(Cumulative_Abn_Ret ~ Accrual_Decile - 1, data = car_data_recent)
+
+stargazer(reg_recent, type = 'text', title = 'Cumulative Abnormal Returns: Recent Years (2010-2023)')
+
+```
+In the 2010–2023 sample, both extremes severely underperform the market. Decile 1 (-17.5%) and Decile 10 (-17.9%) have highly significant negative abnormal returns. A traditional long-short strategy would now yield virtually zero spread.The traditional anomaly has largely been traded away by sophisticated quantitative investors who quickly identify and arbitrage high-accrual firms. 
